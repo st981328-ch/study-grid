@@ -494,6 +494,25 @@ function uid() { return Math.random().toString(36).slice(2, 10) + Date.now().toS
 function sessionLabel(entry) {
   return /[ _]/.test(entry.id) ? entry.id : null;
 }
+// Skill entries' ids start with the session number ("24_About Me" -> 24). This lets the app answer
+// "which session am I up to, and are later ones un-analyzed?" purely from the records — no manual
+// bookkeeping. One session happens per week, so full weeks since the newest analyzed session = how
+// many later sessions should already exist but haven't been synced in yet.
+function sessionNum(entry) {
+  const m = /^(\d+)/.exec(String((entry && entry.id) || ""));
+  return m ? parseInt(m[1], 10) : null;
+}
+function latestSession(webinar) {
+  const numbered = (webinar || []).filter((e) => sessionNum(e) != null);
+  if (numbered.length) return numbered.reduce((a, b) => (sessionNum(b) > sessionNum(a) ? b : a));
+  return (webinar || [])[0] || null;
+}
+function pendingReview(webinar) {
+  const latest = latestSession(webinar);
+  if (!latest) return null;
+  const weeks = Math.max(0, Math.floor((daysSince(latest.date) || 0) / 7));
+  return { latest, num: sessionNum(latest), date: latest.date, weeks };
+}
 // Mirrors scripts/update_study_grid.py's slug() exactly. Words added through the app with this
 // id scheme (instead of uid()) will be recognized as already-present when the skill later syncs
 // the same word in, so mergeSeed's dedup-by-id skips them instead of creating a duplicate card.
@@ -2402,15 +2421,37 @@ function WebinarLiveMode({ latest, onEnd }) {
         {(hasPriorities || hasVocab) && (
           <div className="hair-b px-8 py-5 shrink-0">
             <div style={wrap}>
-              {hasPriorities && (
-                <div className="flex flex-col gap-4 mb-4">
-                  {latest.priorities.map((p, i) => <PriorityItem key={i} item={p} index={i} big />)}
-                </div>
-              )}
+              {/* One clear focus goal, enlarged — the old list of 3 full priorities (number +
+                  category pill + paragraph each) was too dense to glance at mid-session, so the
+                  user asked for a single 主攻 target up top and the other two shrunk to a footnote. */}
+              {hasPriorities && (() => {
+                const main = parsePriority(latest.priorities[0]);
+                const rest = latest.priorities.slice(1).map(parsePriority);
+                return (
+                  <div style={{ marginBottom: 16 }}>
+                    <div style={{ marginBottom: 12 }}>
+                      <span className="pill pill-green">本週主攻</span>
+                    </div>
+                    <div className="fh font-bold" style={{ fontSize: "clamp(30px,5vw,56px)", lineHeight: 1.1, color: INK }}>
+                      {main.title}
+                    </div>
+                    {main.detail && (
+                      <div className="fb" style={{ fontSize: "clamp(16px,2vw,24px)", lineHeight: 1.5, color: "#555", marginTop: 10 }}>
+                        {main.detail}
+                      </div>
+                    )}
+                    {rest.length > 0 && (
+                      <div className="fb" style={{ fontSize: 14, color: "#999", marginTop: 16 }}>
+                        其他:{rest.map((r) => r.title).join(" · ")}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
               {hasVocab && (
-                <div className="flex gap-3 flex-wrap">
+                <div className="flex gap-2 flex-wrap" style={{ marginTop: hasPriorities ? 4 : 0 }}>
                   {latest.vocab.map((v, i) => (
-                    <span key={i} className="pill pill-line" style={{ fontSize: 16, padding: "8px 20px" }}>
+                    <span key={i} className="pill pill-line" style={{ fontSize: 14, padding: "6px 14px" }}>
                       {v.split(" - ")[0]}
                     </span>
                   ))}
@@ -2496,9 +2537,15 @@ function WebinarArchiveChecklist({ onDone, latest, notify }) {
         {phase === "checklist" ? (
           <>
             <span className="pill pill-green">封存確認</span>
-            <div className="fh mt-4 mb-6" style={{ fontWeight: 800, fontSize: "clamp(24px,3vw,32px)", lineHeight: 1.2 }}>
-              Webinar 結束了,先確認錄音有歸檔
+            <div className="fh mt-4 mb-4" style={{ fontWeight: 800, fontSize: "clamp(24px,3vw,32px)", lineHeight: 1.2 }}>
+              Webinar 結束了
             </div>
+            {latest && sessionNum(latest) != null && (
+              <div className="fb text-sm mb-6" style={{ color: "#555" }}>
+                目前最新分析到 <b>第 {sessionNum(latest)} 場</b>({fmtDate(latest.date)})。
+                剛結束的這場還沒分析——可以現在前往,也可以先退出、之後再跑 <span className="fh" style={{ color: INK }}>/webinar</span>。
+              </div>
+            )}
             <label className="flex items-start gap-3 px-4 py-3 mb-6" style={{ border: `1px solid ${INK}` }}>
               <input type="checkbox" checked={fileConfirmed} onChange={(e) => setFileConfirmed(e.target.checked)} className="mt-1" />
               <span className="fb text-sm">錄音檔已手動歸檔到 <b>D:\Ching\Webinar\</b> 底下的新資料夾,檔名含 <b>ching</b>(例如 2-ching970119.aac)</span>
@@ -2525,10 +2572,17 @@ function WebinarArchiveChecklist({ onDone, latest, notify }) {
                 </div>
               </div>
             )}
-            <button onClick={proceed} disabled={!fileConfirmed}
-              className="btn-ink px-8 py-4 text-base mt-6 disabled:opacity-30">
-              確認,前往分析 →
-            </button>
+            <div className="flex gap-3 flex-wrap items-center mt-6">
+              <button onClick={proceed} disabled={!fileConfirmed}
+                className="btn-ink px-8 py-4 text-base disabled:opacity-30">
+                確認,前往分析 →
+              </button>
+              {/* Escape hatch: leave without starting the handoff. The home tab's status banner
+                  remembers which session is the latest analyzed one, so nothing is lost. */}
+              <button onClick={onDone} className="btn-ghost px-6 py-4 text-sm">
+                先退出,之後再分析
+              </button>
+            </div>
           </>
         ) : (
           <>
@@ -2653,6 +2707,28 @@ function WebinarTab({ webinar, pWe, slides = [], notify, jump, clearJump, goToRo
 
       {/* Entries as grid cells like the reference */}
       <div className="flex-1 overflow-y-auto">
+        {/* "Where am I up to?" banner — latest analyzed session number + date, derived from the
+            records. One session/week, so full weeks since it = sessions that happened but aren't
+            analyzed yet (amber nudge). No manual tracking; clears itself once /webinar syncs them in. */}
+        {(() => {
+          const p = pendingReview(webinar);
+          if (!p || p.num == null) return null;
+          const upper = p.num + p.weeks;
+          return (
+            <div className="hair-b flex items-center gap-3 px-5 py-2.5 flex-wrap"
+              style={{ background: p.weeks >= 1 ? "#FBF3D9" : "transparent" }}>
+              <span className="fb text-sm" style={{ color: "#333" }}>
+                最新分析:<b>第 {p.num} 場</b> · {fmtDate(p.date)}
+              </span>
+              {p.weeks >= 1 && (
+                <span className="flex items-center gap-2 fb text-sm" style={{ color: "#6b551a", marginLeft: "auto" }}>
+                  <Ico name="warn" size={14} style={{ color: AMBER }} />
+                  已過 {p.weeks} 週 · 第 {p.num + 1}{p.weeks > 1 ? `–${upper}` : ""} 場還沒分析
+                </span>
+              )}
+            </div>
+          );
+        })()}
         {webinar.length === 0 && (
           <div className="fb text-sm px-6 py-16 text-center" style={{ color: "#777" }}>還沒有 webinar 回顧紀錄</div>
         )}
