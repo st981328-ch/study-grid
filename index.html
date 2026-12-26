@@ -866,13 +866,51 @@ const SYNC_FILE = "studygrid_data.json";
 const SYNC_DESC = "StudyGrid Sync — do not delete";
 const SYNC_POLL_MS = 15000;                 // background poll interval while the tab is visible
 let _syncTimer = null, _syncing = false, _localDirty = false;
+// Every GitHub Pages site of this account shares one origin, hence one localStorage, so the keys
+// carry the app name. The bare sync_* keys are the old shared ones: read once, never written.
+const SYNC_KEYS = {
+  pat: "studygrid_sync_pat",
+  gist: "studygrid_sync_gist_id",
+  base: "studygrid_sync_base",
+  last: "studygrid_sync_last",
+  migrated: "studygrid_sync_migrated",
+};
 let _sgToast = () => {};                     // App registers the React toast so sync msgs show in-app
 function sgToast(m) { try { _sgToast(m); } catch {} }
 
-function syncPat()    { return localStorage.getItem("sync_pat") || ""; }
-function syncGistId() { return localStorage.getItem("sync_gist_id") || ""; }
+function syncPat()    { return localStorage.getItem(SYNC_KEYS.pat) || ""; }
+function syncGistId() { return localStorage.getItem(SYNC_KEYS.gist) || ""; }
 function syncOn()     { return !!(syncPat() && syncGistId()); }
 function ghHead()     { return { "Authorization": "Bearer " + syncPat(), "Accept": "application/vnd.github+json" }; }
+
+// One-time move off the shared keys. They are only adopted when they point at this app's own gist;
+// if another app had overwritten them, sync stays off until it is enabled again on this device.
+async function migrateSharedSync() {
+  const oldPat = localStorage.getItem("sync_pat");
+  if (!oldPat || syncPat() || localStorage.getItem(SYNC_KEYS.migrated)) return;
+  const id = localStorage.getItem("sync_gist_id") || "";
+  const base = localStorage.getItem("sync_base") || "";
+  const last = localStorage.getItem("last_sync_time") || "";
+  let mine = false;
+  if (id) {
+    const r = await fetch("https://api.github.com/gists/" + id, { headers: { "Authorization": "Bearer " + oldPat, "Accept": "application/vnd.github+json" } });
+    if (!r.ok && r.status !== 404) throw new Error("HTTP " + r.status);   // retried on the next load
+    if (r.ok) {
+      const g = await r.json();
+      mine = g.description === SYNC_DESC && !!(g.files && g.files[SYNC_FILE]);
+    }
+  }
+  if (syncPat()) return;   // enabled by hand in the meantime
+  if (mine) {
+    localStorage.setItem(SYNC_KEYS.gist, id);
+    localStorage.setItem(SYNC_KEYS.base, base);
+    localStorage.setItem(SYNC_KEYS.last, last);
+    localStorage.setItem(SYNC_KEYS.pat, oldPat);
+  } else {
+    sgToast("這台的雲端同步需要重新啟用一次");
+  }
+  localStorage.setItem(SYNC_KEYS.migrated, "1");
+}
 
 async function ghUser() {
   const r = await fetch("https://api.github.com/user", { headers: ghHead() });
@@ -906,7 +944,7 @@ async function findOrCreateGist() {
     if (!r.ok) throw new Error("讀取 Gist 清單失敗(" + r.status + ")");
     const list = await r.json();
     if (!list.length) break;
-    const hit = list.find((g) => (g.files && g.files[SYNC_FILE]) || g.description === SYNC_DESC);
+    const hit = list.find((g) => g.description === SYNC_DESC) || list.find((g) => g.files && g.files[SYNC_FILE]);
     if (hit) return { id: hit.id, created: false };
   }
   const body = { description: SYNC_DESC, public: false, files: { [SYNC_FILE]: { content: JSON.stringify(gatherBackupData(), null, 2) } } };
@@ -939,15 +977,15 @@ async function syncPull(opts) {
   try {
     const remote = await fetchRemote();
     if (!remote) { if (!quiet) sgToast("雲端尚無資料"); return; }
-    if (remote._exportedAt && remote._exportedAt === localStorage.getItem("sync_base")) {
+    if (remote._exportedAt && remote._exportedAt === localStorage.getItem(SYNC_KEYS.base)) {
       if (!quiet) sgToast("已是最新"); return;
     }
     // Cloud is newer. In background mode, never clobber unsynced local work or interrupt typing —
     // skip this round and let a later poll / focus catch it.
     if (opts.background && (_localDirty || _syncing || isBusyEditing())) return;
     if (!applyBackupData(remote)) { if (!quiet) sgToast("雲端資料格式不符"); return; }
-    localStorage.setItem("sync_base", remote._exportedAt || "");
-    localStorage.setItem("last_sync_time", new Date().toISOString());
+    localStorage.setItem(SYNC_KEYS.base, remote._exportedAt || "");
+    localStorage.setItem(SYNC_KEYS.last, new Date().toISOString());
     sgToast("已從雲端更新,重新載入…");
     setTimeout(() => location.reload(), opts.background ? 600 : 900);
   } catch (e) {
@@ -963,7 +1001,7 @@ async function syncPush(opts) {
     // Conflict guard: never silently overwrite a cloud copy that moved past our last sync.
     if (!opts.force) {
       const remote = await fetchRemote();
-      const base = localStorage.getItem("sync_base") || "";
+      const base = localStorage.getItem(SYNC_KEYS.base) || "";
       if (remote && remote._exportedAt && remote._exportedAt !== base) {
         if (opts.auto) { sgToast("雲端有較新資料,請先「從雲端拉取」"); return; }
         if (!confirm("雲端有較新的資料,繼續上傳會覆蓋雲端版本。\n\n確定要覆蓋嗎?(建議改按「從雲端拉取」)")) return;
@@ -973,8 +1011,8 @@ async function syncPush(opts) {
     const body = { files: { [SYNC_FILE]: { content: JSON.stringify(data, null, 2) } } };
     const r = await fetch("https://api.github.com/gists/" + syncGistId(), { method: "PATCH", headers: ghHead(), body: JSON.stringify(body) });
     if (!r.ok) throw new Error("上傳失敗(" + r.status + ")");
-    localStorage.setItem("sync_base", data._exportedAt);
-    localStorage.setItem("last_sync_time", new Date().toISOString());
+    localStorage.setItem(SYNC_KEYS.base, data._exportedAt);
+    localStorage.setItem(SYNC_KEYS.last, new Date().toISOString());
     _localDirty = false;
     if (!opts.auto) sgToast("已上傳至雲端");
   } catch (e) {
@@ -996,11 +1034,11 @@ function scheduleSyncPush() {
 // is cleared so a bad PAT never leaves the app half-configured.
 async function setupSync(pat) {
   if (!pat || !pat.trim()) return false;
-  localStorage.setItem("sync_pat", pat.trim());
+  localStorage.setItem(SYNC_KEYS.pat, pat.trim());
   try {
     await ghUser();
     const { id, created } = await findOrCreateGist();
-    localStorage.setItem("sync_gist_id", id);
+    localStorage.setItem(SYNC_KEYS.gist, id);
     // First enable on a device: if the cloud already has data, it WINS — pull it here (never overwrite
     // the cloud with an empty/new device). Only seed the cloud from this device when the gist is brand
     // new or empty. No native confirm() — it's unreliable in embedded webviews, and this default is safe.
@@ -1015,17 +1053,18 @@ async function setupSync(pat) {
     sgToast("雲端同步已啟用");
     return true;
   } catch (e) {
-    localStorage.removeItem("sync_pat");
-    localStorage.removeItem("sync_gist_id");
+    localStorage.removeItem(SYNC_KEYS.pat);
+    localStorage.removeItem(SYNC_KEYS.gist);
     sgToast(e.message || "設定失敗");
     return false;
   }
 }
 
 function disableSync() {
-  localStorage.removeItem("sync_pat");
-  localStorage.removeItem("sync_gist_id");
-  localStorage.removeItem("sync_base");
+  localStorage.removeItem(SYNC_KEYS.pat);
+  localStorage.removeItem(SYNC_KEYS.gist);
+  localStorage.removeItem(SYNC_KEYS.base);
+  localStorage.setItem(SYNC_KEYS.migrated, "1");
 }
 
 // Restore a JSON backup, then — if sync is on — force-push it to the cloud BEFORE the reload, so
@@ -3208,11 +3247,11 @@ const ACCENT_PRESETS = [
 function CloudSyncCell({ notify }) {
   const [on, setOn] = useState(syncOn());
   const [busy, setBusy] = useState(false);
-  const [last, setLast] = useState(localStorage.getItem("last_sync_time") || "");
+  const [last, setLast] = useState(localStorage.getItem(SYNC_KEYS.last) || "");
   const [patOpen, setPatOpen] = useState(false);
-  const [patDraft, setPatDraft] = useState("");
+  const [patDraft, setPatDraft] = useState(localStorage.getItem("sync_pat") || "");
   const fileRef = useRef(null);
-  const refresh = () => { setOn(syncOn()); setLast(localStorage.getItem("last_sync_time") || ""); };
+  const refresh = () => { setOn(syncOn()); setLast(localStorage.getItem(SYNC_KEYS.last) || ""); };
 
   const onRestore = async (e) => {
     const file = e.target.files && e.target.files[0];
@@ -4050,7 +4089,7 @@ root.render(<App />);
 
 // ---- Cloud-sync boot (after first render). A newer cloud copy applies + reloads; the seed on the
 // local build then re-injects any skill data the cloud lacked and pushes it back, so nothing is lost.
-if (syncOn()) syncPull({ silent: true });
+migrateSharedSync().catch(() => {}).then(() => { if (syncOn()) syncPull({ silent: true }); });
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") syncPull({ background: true }); });
 window.addEventListener("focus", () => syncPull({ background: true }));
 setInterval(() => { if (document.visibilityState === "visible") syncPull({ background: true }); }, SYNC_POLL_MS);
